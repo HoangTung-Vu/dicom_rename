@@ -19,7 +19,7 @@ import unicodedata
 import zlib
 
 APP_NAME = "DICOM Rename"
-APP_VERSION = "1.0"
+APP_VERSION = "1.1"
 
 # ----------------------------------------------------------------------------
 #  Doc header DICOM (khong can thu vien ngoai)
@@ -155,21 +155,37 @@ def _decode(raw, charset):
         return raw.decode("latin_1", errors="replace")
 
 
+CHUNK = 2 * 1024 * 1024  # chi doc 2MB dau (header), khong doc ca anh
+
+
 def read_dicom_header(path):
     """Doc cac thong tin benh nhan/ca chup tu 1 file DICOM. Tra ve dict hoac nem DicomError."""
     with open(path, "rb") as f:
         head = f.read(132)
         if len(head) == 132 and head[128:132] == b"DICM":
-            data = f.read()
             has_meta = True
+            data = f.read(CHUNK)
         else:
             # Khong co preamble -> thu doc dang implicit VR little endian
-            f.seek(0)
-            data = f.read()
-            has_meta = data[:2] == b"\x02\x00"
-            if not data or (not has_meta and data[:2] not in (b"\x08\x00", b"\x10\x00", b"\x18\x00", b"\x20\x00")):
+            if head[:2] not in (b"\x02\x00", b"\x08\x00", b"\x10\x00", b"\x18\x00", b"\x20\x00"):
                 raise DicomError("Khong phai DICOM")
+            has_meta = head[:2] == b"\x02\x00"
+            f.seek(0)
+            data = f.read(CHUNK)
+        truncated = bool(f.read(1))
+        try:
+            info = _parse_dicom(data, has_meta)
+            if info.get("name") or info.get("id") or not truncated:
+                return info
+        except (DicomError, struct.error, IndexError, ValueError):
+            if not truncated:
+                raise
+        # header qua lon -> doc toan bo file
+        f.seek(132 if has_meta and head[128:132] == b"DICM" else 0)
+        return _parse_dicom(f.read(), has_meta)
 
+
+def _parse_dicom(data, has_meta):
     ts = "1.2.840.10008.1.2.1"  # mac dinh explicit LE
     pos = 0
     if has_meta:
@@ -189,7 +205,7 @@ def read_dicom_header(path):
     body = data[pos:]
     if ts == "1.2.840.10008.1.2.1.99":  # Deflated
         try:
-            body = zlib.decompress(body, -15)
+            body = zlib.decompressobj(-15).decompress(body)
         except zlib.error:
             raise DicomError("Loi giai nen")
     little = ts != "1.2.840.10008.1.2.2"
@@ -294,80 +310,166 @@ def build_name(info, template, no_accents=False):
     return safe_folder_name(name) or "KHONG_TEN"
 
 
-def _iter_dicom_candidates(folder, max_files=4000):
-    n = 0
-    for root, dirs, files in os.walk(folder):
-        dirs.sort()
-        for fn in sorted(files):
-            low = fn.lower()
-            if low.endswith((".txt", ".csv", ".xml", ".jpg", ".png", ".pdf", ".exe", ".ini", ".log", ".zip", ".rar", ".html")):
-                continue
-            if fn.upper() == "DICOMDIR":
-                continue
-            yield os.path.join(root, fn)
-            n += 1
-            if n >= max_files:
-                return
+SKIP_EXT = (".txt", ".csv", ".xml", ".jpg", ".jpeg", ".png", ".bmp", ".gif", ".pdf", ".exe", ".dll", ".ini",
+            ".log", ".zip", ".rar", ".7z", ".html", ".htm", ".js", ".css", ".inf", ".bat", ".py", ".doc",
+            ".docx", ".xls", ".xlsx", ".mp4", ".avi", ".db", ".lnk", ".json")
 
 
-def scan_folder(folder, samples=5):
-    """Doc metadata 1 thu muc benh nhan. Lay mau vai file (dau/giua/cuoi) de kiem tra."""
-    files = list(_iter_dicom_candidates(folder))
-    count = len(files)
+def _is_candidate(fn):
+    low = fn.lower()
+    return not low.endswith(SKIP_EXT) and fn.upper() != "DICOMDIR" and not fn.startswith(".")
+
+
+def _key(info):
+    return (info.get("id", "").strip().upper(), info.get("name", "").strip().upper())
+
+
+def _sample_dir(dirpath, files):
+    """Doc mau 3 file (dau/giua/cuoi) trong 1 thu muc. Tra ve list info hop le."""
     if not files:
-        return None, 0, "Khong co file"
-    idx = sorted({0, count // 4, count // 2, (3 * count) // 4, count - 1})[:samples]
+        return []
+    n = len(files)
+    order = sorted({0, n // 2, n - 1})
     infos = []
-    tried = 0
-    for i in idx:
+    for i in order:
         try:
-            infos.append(read_dicom_header(files[i]))
-        except (DicomError, OSError, struct.error, IndexError):
+            infos.append(read_dicom_header(os.path.join(dirpath, files[i])))
+        except (DicomError, OSError, struct.error, IndexError, ValueError):
             pass
-        tried += 1
     if not infos:
-        # thu them vai file dau tien
-        for f in files[:20]:
+        # co the file dau/cuoi khong phai DICOM -> thu them vai file
+        for fn in files[1:15]:
             try:
-                infos.append(read_dicom_header(f))
+                infos.append(read_dicom_header(os.path.join(dirpath, fn)))
                 break
-            except (DicomError, OSError, struct.error, IndexError):
+            except (DicomError, OSError, struct.error, IndexError, ValueError):
                 continue
-    if not infos:
-        return None, count, "Khong doc duoc DICOM"
-    info = dict(infos[0])
-    names = {i.get("name", "") for i in infos}
-    ids = {i.get("id", "") for i in infos}
-    info["modalities"] = sorted({i.get("modality", "") for i in infos if i.get("modality")})
-    warn = ""
-    if len(names) > 1 or len(ids) > 1:
-        warn = "CANH BAO: thu muc chua nhieu benh nhan (" + "; ".join(sorted(names)) + ")"
-    return info, count, warn
+    return infos
 
 
-def list_patient_folders(root, only_uid_like=True):
-    """Tra ve danh sach thu muc con can doi ten.
-    Neu chinh 'root' chua file DICOM truc tiep (chon nham 1 thu muc BN) -> tra ve [root]."""
+def _new_agg():
+    return {"keys": set(), "names": set(), "count": 0, "dates": set(), "mods": set(),
+            "studies": set(), "first": None, "series_dirs": 0}
+
+
+def _merge(a, b):
+    a["keys"] |= b["keys"]
+    a["names"] |= b["names"]
+    a["count"] += b["count"]
+    a["dates"] |= b["dates"]
+    a["mods"] |= b["mods"]
+    a["studies"] |= b["studies"]
+    a["series_dirs"] += b["series_dirs"]
+    if a["first"] is None:
+        a["first"] = b["first"]
+
+
+def analyze_tree(root, only_numeric=True, progress=None):
+    """Quet TOAN BO cay thu muc ben duoi 'root' (moi cap), nhom anh theo benh nhan,
+    va tim ra thu muc 'cap benh nhan' can doi ten:
+      = thu muc cao nhat ma toan bo ben trong chi thuoc 1 benh nhan.
+    Vi du ho tro:
+      Me/1.2.840.../*.dcm                      (1 cap)
+      Me/1.2.840.../{CT, PET, 1.2.3, ...}/*.dcm (thu muc BN co 3-4 thu muc con)
+      Me/20190105/{1.2.840..., 1.2.840...}/...  (them cap ngay)
+    Tra ve list item."""
     root = os.path.abspath(root)
-    subs = []
-    direct_files = False
-    for e in sorted(os.scandir(root), key=lambda x: x.name):
-        if e.is_dir():
-            if only_uid_like and not UID_LIKE.match(e.name):
-                continue
-            subs.append(e.path)
-        elif e.is_file() and (e.name.lower().endswith(".dcm") or "." not in e.name):
-            direct_files = True
-    if not subs and direct_files:
-        return [root]
-    return subs
+    walk = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if not d.startswith((".", "$")) and d != "System Volume Information")
+        walk.append((dirpath, list(dirnames), sorted(f for f in filenames if _is_candidate(f))))
+    total = len(walk)
+
+    own = {}
+    children = {}
+    for k, (dirpath, dirnames, files) in enumerate(walk):
+        children[dirpath] = [os.path.join(dirpath, d) for d in dirnames]
+        a = _new_agg()
+        infos = _sample_dir(dirpath, files)
+        if infos:
+            a["count"] = len(files)
+            a["series_dirs"] = 1
+            a["first"] = infos[0]
+            for i in infos:
+                a["keys"].add(_key(i))
+                a["names"].add(i.get("name", ""))
+                if i.get("study_date"):
+                    a["dates"].add(i["study_date"])
+                if i.get("modality"):
+                    a["mods"].add(i["modality"])
+                if i.get("study_uid"):
+                    a["studies"].add(i["study_uid"])
+        own[dirpath] = a
+        if progress:
+            progress(k + 1, total)
+
+    # tong hop tu duoi len
+    sub = {}
+    for dirpath, _, _ in reversed(walk):
+        a = _new_agg()
+        _merge(a, own[dirpath])
+        for c in children[dirpath]:
+            if c in sub:
+                _merge(a, sub[c])
+        sub[dirpath] = a
+
+    def is_num(p):
+        return bool(UID_LIKE.match(os.path.basename(p)))
+
+    def dicom_children(d):
+        return [c for c in children[d] if sub.get(c) and sub[c]["count"]]
+
+    def make_item(d, a, warn="", blocked=False):
+        info = dict(a["first"] or {})
+        info["modalities"] = sorted(a["mods"])
+        info["study_dates"] = sorted(a["dates"])
+        if a["dates"]:
+            info["study_date"] = min(a["dates"])
+        rel = os.path.relpath(d, root)
+        rel = os.path.basename(root) if rel == "." else os.path.join(os.path.basename(root), rel)
+        return {"path": d, "rel": rel, "info": info if a["first"] else None, "count": a["count"],
+                "series": a["series_dirs"], "studies": len(a["studies"]), "subdirs": len(dicom_children(d)),
+                "warn": warn, "blocked": blocked, "selected": not blocked and not warn and bool(a["first"])}
+
+    def pick(d, is_root=False):
+        a = sub[d]
+        if not a["count"]:
+            return []
+        if len(a["keys"]) == 1:
+            kids = dicom_children(d)
+            if is_root and not own[d]["count"] and len(kids) == 1:
+                # thu muc me chi boc 1 thu muc -> xet thu muc ben trong
+                return pick(kids[0], is_root=True)
+            if not only_numeric or is_num(d):
+                return [make_item(d, a)]
+            if is_root:
+                res = []
+                for c in kids:
+                    res += pick(c)
+                if res:
+                    return res
+            return [make_item(d, a, warn="Bỏ qua: tên không phải dạng số (có thể đã đổi tên)", blocked=True)]
+        # nhieu benh nhan -> di sau xuong
+        res = []
+        if own[d]["count"]:
+            o = own[d]
+            res.append(make_item(d, o, warn="Thư mục chứa trực tiếp ảnh của nhiều BN: "
+                                 + "; ".join(sorted(o["names"])), blocked=True)
+                       if len(o["keys"]) > 1 else
+                       make_item(d, o, warn="Có ảnh lẻ nằm cùng cấp với thư mục BN khác - không đổi tên", blocked=True))
+        for c in children[d]:
+            if c in sub:
+                res += pick(c)
+        return res
+
+    return pick(root, is_root=True)
 
 
 def plan_renames(items, template, no_accents=False):
     """items: list dict {path, info,...}. Gan 'new_name' va xu ly trung ten."""
     used = {}
     for it in items:
-        if not it.get("info"):
+        if not it.get("info") or it.get("blocked"):
             it["new_name"] = ""
             continue
         parent = os.path.dirname(it["path"])
@@ -433,6 +535,15 @@ def apply_renames(items, log_dir):
     return ok, err, log_path
 
 
+def log_dir_for(root, items):
+    """Log luu o thu muc me; neu chinh thu muc me bi doi ten thi luu ra ngoai 1 cap."""
+    root = os.path.abspath(root)
+    if any(os.path.normcase(os.path.abspath(it["path"])) == os.path.normcase(root)
+           and it.get("selected") and it.get("new_name") for it in items):
+        return os.path.dirname(root)
+    return root
+
+
 def undo_from_log(log_path):
     ok = err = 0
     msgs = []
@@ -475,19 +586,16 @@ def run_cli(argv):
             print("  ", m)
         return
 
-    root = a.cli
-    folders = list_patient_folders(root, not a.all)
-    items = []
-    for p in folders:
-        info, n, warn = scan_folder(p)
-        items.append({"path": p, "info": info, "count": n, "warn": warn, "selected": info is not None})
+    root = os.path.abspath(a.cli)
+    items = analyze_tree(root, not a.all)
     plan_renames(items, a.template, a.no_accents)
     for it in items:
         i = it["info"] or {}
-        print(f"{os.path.basename(it['path'])}\n   -> {it['new_name'] or '(bo qua)'}   "
-              f"[{i.get('id','')}, {i.get('study_date','')}, {it['count']} file] {it['warn']}")
+        print(f"{it['rel']}\n   -> {it['new_name'] or '(bo qua)'}   "
+              f"[{i.get('id','')}, {', '.join(i.get('study_dates', []))}, {it['subdirs']} thu muc con, "
+              f"{it['count']} file] {it['warn']}")
     if a.apply:
-        ok, err, log = apply_renames(items, root if os.path.isdir(root) and folders != [os.path.abspath(root)] else os.path.dirname(os.path.abspath(root)))
+        ok, err, log = apply_renames(items, log_dir_for(root, items))
         print(f"\nDa doi ten {ok} thu muc, {err} loi. Log: {log}")
     else:
         print("\n(Xem truoc - them --apply de doi ten that)")
@@ -553,13 +661,14 @@ def run_gui():
     # --- Bang
     mid = ttk.Frame(root, padding=(8, 0))
     mid.pack(fill="both", expand=True)
-    cols = ("chk", "old", "new", "name", "id", "date", "mod", "count", "status")
-    heads = ("✓", "Tên thư mục hiện tại", "Tên mới", "Tên bệnh nhân", "Mã BN", "Ngày chụp", "Loại", "Số file", "Trạng thái")
-    widths = (32, 300, 230, 180, 100, 90, 60, 60, 200)
+    cols = ("chk", "old", "new", "name", "id", "date", "mod", "sub", "count", "status")
+    heads = ("✓", "Thư mục hiện tại", "Tên mới", "Tên bệnh nhân", "Mã BN", "Ngày chụp", "Loại",
+             "TM con", "Số file", "Trạng thái")
+    widths = (32, 300, 230, 170, 95, 90, 60, 55, 60, 220)
     tree = ttk.Treeview(mid, columns=cols, show="headings", selectmode="extended")
     for c, h, w in zip(cols, heads, widths):
         tree.heading(c, text=h)
-        tree.column(c, width=w, anchor="center" if c in ("chk", "date", "count", "mod") else "w",
+        tree.column(c, width=w, anchor="center" if c in ("chk", "date", "count", "mod", "sub") else "w",
                     stretch=c in ("old", "new", "status"))
     vs = ttk.Scrollbar(mid, orient="vertical", command=tree.yview)
     tree.configure(yscrollcommand=vs.set)
@@ -573,7 +682,7 @@ def run_gui():
     # --- Duoi
     bot = ttk.Frame(root, padding=8)
     bot.pack(fill="x")
-    status_var = tk.StringVar(value="Chọn thư mục chứa các thư mục bệnh nhân (tên dạng số) rồi bấm Quét.")
+    status_var = tk.StringVar(value="Chọn thư mục mẹ (có thể chứa nhiều cấp thư mục con) rồi bấm Quét.")
     prog = ttk.Progressbar(bot, length=200, mode="determinate")
     prog.pack(side="left")
     ttk.Label(bot, textvariable=status_var).pack(side="left", padx=8)
@@ -592,6 +701,8 @@ def run_gui():
             tags = []
             if it.get("status", "").startswith("Đã"):
                 tags.append("done")
+            elif it.get("blocked") and info:
+                tags.append("warn")
             elif not info or it.get("status", "").startswith("Lỗi"):
                 tags.append("err")
             elif it.get("warn"):
@@ -600,12 +711,13 @@ def run_gui():
                 tags.append("off")
             tree.insert("", "end", iid=str(i), tags=tags, values=(
                 "☑" if it.get("selected") else "☐",
-                os.path.basename(it["path"]),
+                it.get("rel") or os.path.basename(it["path"]),
                 it.get("new_name", ""),
                 info.get("name", ""),
                 info.get("id", ""),
-                _fmt_date(info.get("study_date", "")),
+                ", ".join(_fmt_date(x) for x in info.get("study_dates", [])) or _fmt_date(info.get("study_date", "")),
                 "-".join(info.get("modalities", [])),
+                it.get("subdirs", 0),
                 it.get("count", 0),
                 st,
             ))
@@ -626,7 +738,7 @@ def run_gui():
 
     def set_all(v):
         for it in state["items"]:
-            if it.get("info") and not it.get("status", "").startswith("Đã"):
+            if it.get("info") and not it.get("blocked") and not it.get("status", "").startswith("Đã"):
                 it["selected"] = v
         refresh()
 
@@ -638,7 +750,7 @@ def run_gui():
         if not row:
             return
         it = state["items"][int(row)]
-        if col == "#1" and it.get("info"):
+        if col == "#1" and it.get("info") and not it.get("blocked"):
             it["selected"] = not it.get("selected")
             refresh()
 
@@ -648,6 +760,8 @@ def run_gui():
         if not row or col != "#3":
             return
         it = state["items"][int(row)]
+        if it.get("blocked") or not it.get("info"):
+            return
         box = tree.bbox(row, col)
         if not box:
             return
@@ -678,40 +792,36 @@ def run_gui():
         if not d or not os.path.isdir(d):
             messagebox.showwarning(APP_NAME, "Vui lòng chọn một thư mục hợp lệ.")
             return
-        state["root"] = d
-        try:
-            folders = list_patient_folders(d, uid_var.get())
-        except OSError as ex:
-            messagebox.showerror(APP_NAME, str(ex))
-            return
-        if not folders:
-            messagebox.showinfo(APP_NAME, "Không tìm thấy thư mục con nào cần đổi tên.\n"
-                                "(Nếu tên thư mục không phải dạng số, hãy bỏ tick 'Chỉ thư mục tên dạng số'.)")
-            return
+        state["root"] = os.path.abspath(d)
         state["items"] = []
-        prog.configure(maximum=len(folders), value=0)
-        status_var.set(f"Đang quét {len(folders)} thư mục...")
+        prog.configure(maximum=1, value=0)
+        status_var.set("Đang quét toàn bộ các thư mục con...")
         refresh()
+        only_num = uid_var.get()
 
         def worker():
-            res = []
-            for k, p in enumerate(folders):
-                try:
-                    info, n, warn = scan_folder(p)
-                except Exception as ex:  # an toan
-                    info, n, warn = None, 0, f"Lỗi: {ex}"
-                warn = warn.replace("CANH BAO: thu muc chua nhieu benh nhan", "CẢNH BÁO: nhiều bệnh nhân trong 1 thư mục")
-                res.append({"path": p, "info": info, "count": n, "warn": warn,
-                            "selected": bool(info) and not warn})
-                root.after(0, lambda v=k + 1: prog.configure(value=v))
-            root.after(0, lambda: done(res))
+            def prg(k, total):
+                if k == total or k % 5 == 0:
+                    root.after(0, lambda: (prog.configure(maximum=total, value=k),
+                                           status_var.set(f"Đang quét thư mục {k}/{total}...")))
+            try:
+                res = analyze_tree(d, only_num, prg)
+                root.after(0, lambda: done(res))
+            except Exception as ex:  # an toan
+                msg = str(ex)
+                root.after(0, lambda m=msg: (status_var.set("Lỗi khi quét"), messagebox.showerror(APP_NAME, m)))
 
         def done(res):
             state["items"] = res
             plan_renames(res, tpl_var.get() or "{name}", acc_var.get())
-            ok = sum(1 for r in res if r["info"])
-            status_var.set(f"Đã quét {len(res)} thư mục, đọc được {ok}. Kiểm tra cột 'Tên mới' "
-                           f"(nháy đúp để sửa, bấm ô ✓ để bỏ chọn) rồi bấm ĐỔI TÊN.")
+            if not res:
+                status_var.set("Không tìm thấy file DICOM nào trong thư mục đã chọn.")
+                refresh()
+                messagebox.showinfo(APP_NAME, "Không tìm thấy file DICOM nào trong thư mục đã chọn.")
+                return
+            ok = sum(1 for r in res if r.get("selected"))
+            status_var.set(f"Tìm thấy {len(res)} thư mục bệnh nhân, {ok} thư mục sẽ được đổi tên. Kiểm tra cột "
+                           f"'Tên mới' (nháy đúp để sửa, bấm ô ✓ để bỏ chọn) rồi bấm ĐỔI TÊN.")
             refresh()
 
         threading.Thread(target=worker, daemon=True).start()
@@ -724,9 +834,8 @@ def run_gui():
         if not messagebox.askyesno(APP_NAME, f"Đổi tên {len(sel)} thư mục?\n\n"
                                    "Một file log (.csv) sẽ được lưu để có thể hoàn tác."):
             return
-        log_dir = state["root"]
-        if len(state["items"]) == 1 and os.path.normcase(state["items"][0]["path"]) == os.path.normcase(os.path.abspath(state["root"])):
-            log_dir = os.path.dirname(os.path.abspath(state["root"]))
+        log_dir = log_dir_for(state["root"], state["items"])
+        old_root = state["root"]
         try:
             ok, err, log = apply_renames(state["items"], log_dir)
         except OSError as ex:
@@ -739,8 +848,13 @@ def run_gui():
                 it["selected"] = False
             elif s.startswith("Loi"):
                 it["status"] = "Lỗi" + s[3:]
-        if len(state["items"]) == 1 and state["items"][0]["status"] == "Đã đổi tên":
-            folder_var.set(state["items"][0]["path"])
+            elif s == "Giu nguyen":
+                it["status"] = "Giữ nguyên"
+            if it.get("status") == "Đã đổi tên" and os.path.dirname(it["path"]) == os.path.dirname(old_root) \
+                    and not os.path.exists(old_root):
+                # chinh thu muc da chon bi doi ten
+                state["root"] = it["path"]
+                folder_var.set(it["path"])
         state["last_log"] = log
         refresh()
         status_var.set(f"Đã đổi tên {ok} thư mục, {err} lỗi. Log: {log}")
@@ -759,11 +873,15 @@ def run_gui():
         ok, err, msgs = undo_from_log(log)
         messagebox.showinfo(APP_NAME, f"Đã khôi phục {ok} thư mục, {err} lỗi." + ("\n\n" + "\n".join(msgs[:10]) if msgs else ""))
         state["last_log"] = ""
-        if state["items"]:
-            if len(state["items"]) == 1:
-                # thu muc goc co the da doi ten lai
-                pass
-            start_scan_safe()
+        # neu thu muc dang chon da bi doi ten -> tro lai ten cu
+        try:
+            with open(log, newline="", encoding="utf-8-sig") as f:
+                for row in csv.DictReader(f):
+                    if os.path.normcase(row["duong_dan_moi"]) == os.path.normcase(folder_var.get()):
+                        folder_var.set(row["duong_dan_cu"])
+        except (OSError, KeyError):
+            pass
+        start_scan_safe()
 
     def start_scan_safe():
         if os.path.isdir(folder_var.get()):
